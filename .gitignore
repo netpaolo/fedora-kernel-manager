@@ -1,0 +1,10 @@
+# Distribution archives
+*.zip
+
+# Python
+__pycache__/
+*.pyc
+
+# Editor temporary files
+*~
+*.swp

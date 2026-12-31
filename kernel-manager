@@ -1,0 +1,877 @@
+#!/usr/bin/python3 -I
+"""Fedora Kernel Manager (command: kernel-manager)
+
+Checks whether a new kernel is available on Fedora and whether the NVIDIA
+driver (akmod-nvidia from RPM Fusion) builds correctly against it.
+
+RPM Fusion does not publish prebuilt kmods for every kernel: akmods builds them
+locally on first boot. The only reliable way to know whether the driver is
+"ready" for the new kernel is to try building it. This script does so in a
+temporary directory, without installing anything and without root:
+  - downloads kernel-devel for the new kernel (if not already installed)
+  - uses the latest available version of akmod-nvidia /
+    xorg-x11-drv-nvidia-kmodsrc (if there is an update, that is what it tests)
+  - prepares the sources with "rpmbuild -bp" on the akmod's original spec
+    (same patches and open/closed choice as akmods) and builds with make
+
+Uses the rpm database (python3-rpm) for packages and version comparison, and
+tomllib for /etc/dnf/versionlock.toml; dnf, rpmbuild, make, sudo and akmods
+remain external commands.
+
+Exit codes: 0 ok, 10 NVIDIA driver not compatible, 20 error.
+
+Author: Paolo Raccuglia
+Copyright (C) 2026 Paolo Raccuglia
+
+This program is free software: you can redistribute it and/or modify
+it under the terms of the GNU General Public License as published by
+the Free Software Foundation, either version 3 of the License, or
+(at your option) any later version.
+
+This program is distributed in the hope that it will be useful,
+but WITHOUT ANY WARRANTY; without even the implied warranty of
+MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+GNU General Public License for more details.
+
+You should have received a copy of the GNU General Public License
+along with this program.  If not, see <https://www.gnu.org/licenses/>.
+"""
+
+__author__ = "Paolo Raccuglia"
+__license__ = "GPL-3.0-or-later"
+
+import contextlib
+import datetime
+import functools
+import hashlib
+import json
+import os
+import re
+import shutil
+import signal
+import subprocess
+import sys
+import tempfile
+import time
+import tomllib
+import traceback
+from pathlib import Path
+
+import rpm
+
+EXIT_OK, EXIT_INCOMPATIBLE, EXIT_ERROR = 0, 10, 20
+
+PROG = os.path.basename(sys.argv[0])
+ARCH = os.uname().machine
+RUNNING = os.uname().release
+JOBS = os.cpu_count() or 2
+CACHE_DIR = Path(os.environ.get("XDG_CACHE_HOME") or Path.home() / ".cache") / "fedora-kernel-man"
+RESULTS_FILE = CACHE_DIR / "results.json"
+VERSIONLOCK_FILE = Path("/etc/dnf/versionlock.toml")
+INSTALL_NAME = "kernel-manager"
+SUDO = [] if os.geteuid() == 0 else ["sudo"]
+
+# ------------------------------------------------------------------ output --
+if sys.stdout.isatty():
+    C_R, C_G, C_Y, C_B, C_0 = "\033[31m", "\033[32m", "\033[33m", "\033[1m", "\033[0m"
+else:
+    C_R = C_G = C_Y = C_B = C_0 = ""
+
+
+def info(msg=""):
+    print(msg, flush=True)
+
+
+def ok(msg):
+    info(f"{C_G}[OK]{C_0} {msg}")
+
+
+def warn(msg):
+    info(f"{C_Y}[!!]{C_0} {msg}")
+
+
+def bad(msg):
+    info(f"{C_R}[KO]{C_0} {msg}")
+
+
+def header(title):
+    info(f"{C_B}== {title} =={C_0}")
+
+
+class Fail(Exception):
+    """Error that ends the script with a documented exit code."""
+
+    def __init__(self, msg, code=EXIT_ERROR):
+        super().__init__(msg)
+        self.code = code
+
+
+# ------------------------------------------------------- external commands --
+def run(cmd, **kw):
+    """Run a command; output goes to the terminal (for sudo, interactive dnf...)."""
+    return subprocess.run(cmd, **kw).returncode == 0
+
+
+@contextlib.contextmanager
+def deferred_signals(reraise=True):
+    """Inside the block, Ctrl-C/SIGTERM/SIGHUP do not interrupt Python: they are
+    recorded and, if reraise is set, the script exits with an error at the end.
+    The running command still gets Ctrl-C from the terminal and decides for
+    itself how to stop."""
+    got = []
+    sigs = (signal.SIGINT, signal.SIGTERM, signal.SIGHUP)
+    old = {s: signal.signal(s, lambda n, f: got.append(n)) for s in sigs}
+    try:
+        yield got
+    finally:
+        for s, h in old.items():
+            signal.signal(s, h)
+    if got and reraise:
+        raise Fail("interrupted (the operation in progress was allowed to finish)")
+
+
+def run_fg(cmd):
+    """For commands that modify the system (dnf, versionlock, akmods):
+    on an interruption subprocess.run would SIGKILL the command, leaving for
+    example a dnf transaction half done. Here we always wait for the command
+    to finish; the return value tells whether it succeeded."""
+    with deferred_signals():
+        return subprocess.Popen(cmd).wait() == 0
+
+
+def out(cmd):
+    """Run a command and return its stdout ('' if it fails)."""
+    p = subprocess.run(cmd, capture_output=True, text=True)
+    return p.stdout if p.returncode == 0 else ""
+
+
+def have(cmd):
+    return shutil.which(cmd) is not None
+
+
+def sudo_auth():
+    if SUDO and not run(["sudo", "-v"]):
+        raise Fail("sudo authentication failed")
+
+
+# ----------------------------------------------------- versions and packages --
+def split_vr(vr):
+    v, _, r = vr.rpartition("-")
+    return v, r
+
+
+def vr_cmp(a, b):
+    """Official RPM comparison of two 'version-release' strings."""
+    return rpm.labelCompare(("0", *split_vr(a)), ("0", *split_vr(b)))
+
+
+def newest(vrs):
+    best = None
+    for vr in vrs:
+        if vr and (best is None or vr_cmp(vr, best) > 0):
+            best = vr
+    return best
+
+
+def strip_arch(kver):
+    """'7.3.3-300.fc45.x86_64+debug' -> '7.3.3-300.fc45'"""
+    k = kver.split("+", 1)[0]
+    return k[: -len(ARCH) - 1] if k.endswith("." + ARCH) else k
+
+
+def rpm_headers(name=None, glob=None):
+    # a new TransactionSet for every query: sees packages that were just installed
+    ts = rpm.TransactionSet()
+    mi = ts.dbMatch("name", name) if name else ts.dbMatch()
+    if glob:
+        mi.pattern("name", rpm.RPMMIRE_GLOB, glob)
+    return list(mi)
+
+
+def vr_of(h):
+    return f"{h['version']}-{h['release']}"
+
+
+def installed_vrs(name):
+    return [vr_of(h) for h in rpm_headers(name=name)]
+
+
+def is_installed(name, vr=None):
+    return any(vr is None or v == vr for v in installed_vrs(name))
+
+
+# Packages that are locked and upgraded together with the kernel. Excluded:
+#  - kernel-headers / kernel-cross-headers: headers for ordinary programs
+#    (used by glibc-devel, not akmods); they must be free to update
+#  - kernel-debug-*: debug variant of the kernel, not used
+_KERNEL_RE = re.compile(r"^kernel(-|$)")
+_KERNEL_EXCLUDED = re.compile(r"^kernel-(headers|cross-headers)$|^kernel-debug(-|$)")
+
+
+def installed_kernel_pkgs(vr):
+    """Names of the kernel packages installed at the given version."""
+    return sorted({h["name"] for h in rpm_headers(glob="kernel*")
+                   if vr_of(h) == vr and _KERNEL_RE.match(h["name"])
+                   and not _KERNEL_EXCLUDED.match(h["name"])})
+
+
+def kmod_ready(kver):
+    """kmod-nvidia for that kernel is installed and matches the akmod version."""
+    kv = installed_vrs(f"kmod-nvidia-{kver}")
+    av = installed_vrs("akmod-nvidia")
+    return bool(kv) and bool(av) and newest(kv) == newest(av)
+
+
+class Dnf:
+    def __init__(self):
+        self.base = ["dnf", "-q"]
+
+    def refresh(self):
+        if not run(self.base + ["makecache", "--refresh"],
+                   stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL):
+            warn("could not refresh dnf metadata")
+
+    def available(self, specs, qf="%{name}"):
+        """repoquery on the repositories (ignores versionlock)."""
+        if not specs:
+            return []
+        txt = out(self.base + ["repoquery", "--available", f"--arch={ARCH},noarch",
+                               "--qf", qf + "\n", *specs])
+        return [line for line in txt.splitlines() if line]
+
+    def latest(self, name):
+        return newest(self.available([name], "%{version}-%{release}"))
+
+    def download(self, nevra, dest):
+        if not run(self.base + ["download", "--destdir", str(dest), nevra],
+                   stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL):
+            raise Fail(f"download failed: {nevra}")
+
+
+# ---------------------------------------------------------------- versionlock --
+def versionlock_entries():
+    try:
+        with open(VERSIONLOCK_FILE, "rb") as f:
+            return tomllib.load(f).get("packages", [])
+    except FileNotFoundError:
+        return []
+    except (OSError, tomllib.TOMLDecodeError) as e:
+        raise Fail(f"cannot read {VERSIONLOCK_FILE}: {e}")
+
+
+def locked_kernel_names():
+    return sorted({p.get("name", "") for p in versionlock_entries()
+                   if _KERNEL_RE.match(p.get("name", ""))})
+
+
+def locked_versions(name):
+    vers = []
+    for p in versionlock_entries():
+        if p.get("name") != name:
+            continue
+        for c in p.get("conditions", []):
+            cmp = c.get("comparator", "=")
+            vers.append(c.get("value", "") if cmp == "=" else f"{cmp} {c.get('value', '')}")
+    return sorted(set(vers))
+
+
+def kernel_is_locked():
+    return "kernel-core" in locked_kernel_names()
+
+
+def remove_kernel_locks():
+    names = locked_kernel_names()
+    if not names:
+        info("No versionlock entries on kernel packages.")
+        return True
+    info("Removing locks on: " + " ".join(names))
+    return run_fg(SUDO + ["dnf", "-q", "versionlock", "delete", *names])
+
+
+def apply_kernel_lock(vr):
+    """Replace the kernel locks with locks on the given version."""
+    pkgs = [f"{n}-{vr}" for n in installed_kernel_pkgs(vr)]
+    if not pkgs:
+        bad(f"no kernel package installed at version {vr}")
+        return False
+    if not remove_kernel_locks():
+        return False
+    info(f"Locking at version {vr}: " + " ".join(pkgs))
+    if not run_fg(SUDO + ["dnf", "-q", "versionlock", "add", *pkgs]):
+        return False
+    if not kernel_is_locked():
+        bad("kernel-core is not locked after the operation")
+        return False
+    return True
+
+
+class VersionlockBackup:
+    """Copy of versionlock.toml: if the 'with' block does not reach commit()
+    (error, Ctrl-C, dnf cancelled) the previous configuration is restored, so
+    the kernel is never left unlocked by mistake."""
+
+    def __enter__(self):
+        self.done = False
+        self.had_file = VERSIONLOCK_FILE.exists()
+        self.backup = out(SUDO + ["mktemp", f"{VERSIONLOCK_FILE.parent}/.versionlock.toml.XXXXXX"]).strip()
+        if not self.backup:
+            raise Fail("cannot create the versionlock backup")
+        if self.had_file and not run(SUDO + ["cp", "-a", str(VERSIONLOCK_FILE), self.backup]):
+            run(SUDO + ["rm", "-f", self.backup])
+            raise Fail("cannot create the versionlock backup")
+        return self
+
+    def commit(self):
+        with deferred_signals(reraise=False):
+            run(SUDO + ["rm", "-f", self.backup])
+        self.done = True
+
+    def restore(self):
+        # a second Ctrl-C must not leave the restore half done
+        with deferred_signals(reraise=False):
+            warn("Restoring the previous versionlock configuration.")
+            if self.had_file:
+                okr = run(SUDO + ["cp", "-a", self.backup, str(VERSIONLOCK_FILE)])
+            else:
+                okr = run(SUDO + ["rm", "-f", str(VERSIONLOCK_FILE)])
+            if okr:
+                run(SUDO + ["rm", "-f", self.backup])
+            else:
+                bad(f"restore failed: the copy is in {self.backup}")
+        self.done = True
+
+    def __exit__(self, *exc):
+        if not self.done:
+            self.restore()
+        return False
+
+
+# -------------------------------------------------------------------- cache --
+def load_results():
+    try:
+        data = json.loads(RESULTS_FILE.read_text())
+        return data if isinstance(data, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def save_result(key, result):
+    data = load_results()
+    data[key] = {"result": result, "date": datetime.datetime.now().isoformat(timespec="seconds")}
+    with tempfile.NamedTemporaryFile("w", dir=CACHE_DIR, prefix=".results.", delete=False) as f:
+        json.dump(data, f, indent=2, sort_keys=True)
+    os.replace(f.name, RESULTS_FILE)
+
+
+def config_hash():
+    """GPUs present and rpm macros: they affect patches and the open/closed choice."""
+    lspci = out(["lspci", "-nn"])
+    ids = sorted({m for line in lspci.splitlines()
+                  if "VGA compatible controller" in line or "3D controller" in line
+                  for m in re.findall(r"\[[0-9a-fA-F]{4}:[0-9a-fA-F]{4}\]", line)})
+    macros = rpm.expandMacro("%{?_with_kmod_nvidia_open:open}%{?_without_kmod_nvidia_detect:nodetect}"
+                             "%{?_with_nvidia_defaults:defaults}%{?_without_nvidia_uvm:nouvm}"
+                             "%{?_without_nvidia_modeset:nomodeset}")
+    return hashlib.md5(("".join(ids) + macros).encode()).hexdigest()[:8]
+
+
+# ------------------------------------------------------------------ test build --
+def extract(rpmfile, dest):
+    rpmfile = Path(rpmfile)
+    if not rpmfile.is_file():
+        raise Fail(f"file not found: {rpmfile}")
+    p1 = subprocess.Popen(["rpm2cpio", str(rpmfile)], stdout=subprocess.PIPE)
+    p2 = subprocess.run(["cpio", "-idm", "--quiet"], stdin=p1.stdout, cwd=dest,
+                        stderr=subprocess.DEVNULL)
+    p1.stdout.close()
+    if p1.wait() != 0 or p2.returncode != 0:
+        raise Fail(f"extraction failed: {rpmfile}")
+
+
+def check_deps(rpmfile):
+    """The dependencies of a downloaded (not installed) rpm must be present,
+    otherwise a make failure would be mistaken for an incompatibility."""
+    missing = []
+    for req in sorted(set(out(["rpm", "-qp", "--requires", str(rpmfile)]).splitlines())):
+        if not req or req.startswith("rpmlib(") or req.startswith("("):
+            continue
+        name = req.split()[0]
+        if not out(["rpm", "-q", "--whatprovides", name]):
+            missing.append(name)
+    if missing:
+        m = " ".join(missing)
+        raise Fail(f"missing dependencies required for the build: {m}  (sudo dnf install {m})")
+
+
+def build_test(newk, nv_test, nv_inst, log, dnf):
+    """Build the NVIDIA module against newk. Returns (built, elapsed seconds)."""
+    nv_ver = nv_test.rsplit("-", 1)[0]
+    work = Path(tempfile.mkdtemp(prefix="fedora-kernel-man.", dir=os.environ.get("TMPDIR", "/var/tmp")))
+    try:
+        for d in ("dl", "kdev", "akmod", "srpm", "build", "rpm"):
+            (work / d).mkdir()
+        info()
+        header("Test build")
+
+        # 1) kernel sources (kernel-devel)
+        syssrc = Path("/usr/src/kernels") / newk
+        if not (syssrc / "Makefile").is_file():
+            info(f"  Downloading kernel-devel-{newk} ...")
+            dnf.download(f"kernel-devel-{newk}", work / "dl")
+            kdev_rpm = work / "dl" / f"kernel-devel-{newk}.rpm"
+            check_deps(kdev_rpm)
+            extract(kdev_rpm, work / "kdev")
+            syssrc = work / "kdev/usr/src/kernels" / newk
+        if not (syssrc / "Makefile").is_file():
+            raise Fail(f"kernel sources not found in {syssrc}")
+
+        # 2) akmod SRPM and NVIDIA source tarball
+        datadir_def = []
+        if nv_test == nv_inst:
+            srpm = Path("/usr/src/akmods/nvidia-kmod.latest").resolve()
+            tarball = Path(f"/usr/share/nvidia-kmod-{nv_ver}/nvidia-kmod-{nv_ver}-{ARCH}.tar.xz")
+        else:
+            info(f"  Downloading akmod-nvidia and xorg-x11-drv-nvidia-kmodsrc {nv_test} ...")
+            for pkg in ("akmod-nvidia", "xorg-x11-drv-nvidia-kmodsrc"):
+                dnf.download(f"{pkg}-{nv_test}.{ARCH}", work / "dl")
+                extract(work / "dl" / f"{pkg}-{nv_test}.{ARCH}.rpm", work / "akmod")
+            srpms = sorted((work / "akmod/usr/src/akmods").glob("nvidia-kmod-*.src.rpm"))
+            srpm = srpms[0] if srpms else Path("/nonexistent")
+            tarball = work / f"akmod/usr/share/nvidia-kmod-{nv_ver}/nvidia-kmod-{nv_ver}-{ARCH}.tar.xz"
+            datadir_def = ["--define", f"_datadir {work}/akmod/usr/share"]
+        if not srpm.is_file():
+            raise Fail("nvidia-kmod SRPM not found")
+        if not tarball.is_file():
+            raise Fail(f"NVIDIA sources not found: {tarball}")
+        extract(srpm, work / "srpm")
+        specs = sorted((work / "srpm").glob("*.spec"))
+        if not specs:
+            raise Fail(".spec file not found in the SRPM")
+
+        # 3) %prep of the original spec with rpmbuild -bp. kmodtool needs an
+        #    installed kernel-devel only to generate the spec: the actual build
+        #    happens later, against syssrc.
+        candidates = [newk, RUNNING] + sorted(os.listdir("/usr/src/kernels") if os.path.isdir("/usr/src/kernels") else [])
+        prep_kernel = next((k for k in candidates if (Path("/usr/src/kernels") / k / "Makefile").is_file()), None)
+        if not prep_kernel:
+            raise Fail(f"at least one installed kernel-devel is required (sudo dnf install kernel-devel-{RUNNING})")
+
+        info(f"  Preparing NVIDIA sources {nv_test} (rpmbuild -bp) ...")
+        prep_log = CACHE_DIR / "prep-last.log"
+        with open(prep_log, "w") as lf:
+            okp = run(["rpmbuild", "-bp", "--nodeps",
+                       "--define", f"_topdir {work}/rpm", "--define", f"_sourcedir {work}/srpm",
+                       "--define", f"_builddir {work}/build", "--define", f"kernels {prep_kernel}",
+                       *datadir_def, str(specs[0])], stdout=lf, stderr=subprocess.STDOUT)
+        if not okp:
+            raise Fail(f"source preparation failed (log: {prep_log})")
+
+        # the "kernel" directory prepared by %prep, within 4 levels under build/
+        found = [d for depth in ("*", "*/*", "*/*/*", "*/*/*/*")
+                 for d in (work / "build").glob(f"{depth}/kernel")
+                 if d.is_dir() and "nvidia-kmod" in str(d)]
+        srcdir = found[0] if found else None
+        if not srcdir or not (srcdir / "Makefile").is_file():
+            raise Fail(f"prepared sources not found (log: {prep_log})")
+        variant = "open" if (srcdir.parent / "kernel-closed").is_dir() else "closed"
+
+        excl = ""
+        if rpm.expandMacro("%{?_without_nvidia_uvm:1}"):
+            excl += " nvidia_uvm "
+        if rpm.expandMacro("%{?_without_nvidia_modeset:1}"):
+            excl += " nvidia_modeset "
+
+        info(f"  Module: nvidia-{variant}, kernel: {newk}, jobs: {JOBS}")
+        # 4) build (like %build in the spec)
+        info("  Building (this may take a few minutes) ...")
+        start = time.monotonic()
+        with open(log, "w") as lf:
+            rc = subprocess.run(
+                ["make", "-C", str(srcdir), f"-j{JOBS}", f"KERNEL_UNAME={newk}", f"SYSSRC={syssrc}",
+                 "IGNORE_CC_MISMATCH=1", "IGNORE_XEN_PRESENCE=1", "IGNORE_PREEMPT_RT_PRESENCE=1", "module"],
+                stdout=lf, stderr=subprocess.STDOUT,
+                env={**os.environ, "NV_EXCLUDE_KERNEL_MODULES": excl}).returncode
+        elapsed = int(time.monotonic() - start)
+
+        text = log.read_text(errors="replace")
+        if rc != 0 and re.search(r"No space left on device|Cannot allocate memory|Killed signal terminated", text):
+            raise Fail(f"build stopped by a system problem (disk space or memory), not a driver one. Log: {log}")
+        return rc == 0 and (srcdir / "nvidia.ko").is_file(), elapsed
+    finally:
+        shutil.rmtree(work, ignore_errors=True)
+
+
+def first_errors(log):
+    try:
+        lines = log.read_text(errors="replace").splitlines()
+    except OSError:
+        return []
+    errs = [l for l in lines if re.search(r"error:|Error [0-9]", l)][:5]
+    return [re.sub(r"[^\[\] :]*/fedora-kernel-man\.[A-Za-z0-9_]{6,}/", "", l) for l in errs]
+
+
+# --------------------------------------------------------------------- commands --
+def usage():
+    print(f"""Usage: {PROG} [command]
+
+  status     show running and installed kernels, NVIDIA driver and lock state
+             (local information only: no network access, no sudo)
+  check      check whether there is a new kernel and whether the NVIDIA driver
+             (akmod) builds against it, with a test in a temporary directory
+  upgrade    same as check and, if the driver builds: remove the lock, upgrade
+             kernel and NVIDIA driver, wait for akmods and lock the new version
+             (if something goes wrong, the previous lock is restored)
+  lock       lock the running kernel ({RUNNING})
+  unlock     remove the kernel lock
+  clean      delete cached results and logs (the test will be run again)
+  install    copy this script to ~/.local/bin/{INSTALL_NAME}
+  help       show this help (also when no command is given)
+
+Exit codes: 0 ok, 10 NVIDIA driver not compatible, 20 error.
+Logs and results: {CACHE_DIR}""")
+
+
+def cmd_status():
+    running_vr = strip_arch(RUNNING)
+    av = newest(installed_vrs("akmod-nvidia"))
+    header("Kernel")
+    info(f"  Running:       {RUNNING}")
+    info("  Installed (* = running), with the NVIDIA module built for each:")
+    for vr in sorted(installed_vrs("kernel-core"), key=functools.cmp_to_key(vr_cmp)):
+        mark = "*" if vr == running_vr else " "
+        kv = newest(installed_vrs(f"kmod-nvidia-{vr}.{ARCH}"))
+        if not kv:
+            state = f"{C_R}NVIDIA module missing{C_0}"
+        elif kv == av:
+            state = f"{C_G}module {kv}{C_0}"
+        else:
+            state = f"{C_Y}module {kv} (outdated, akmods will rebuild it){C_0}"
+        info(f"   {mark} {vr}.{ARCH}   {state}")
+
+    info()
+    header("NVIDIA driver")
+    info(f"  akmod-nvidia installed: {av or 'not installed'}")
+    ver_file = Path("/sys/module/nvidia/version")
+    if ver_file.is_file():
+        lic = "proprietary" if out(["modinfo", "-F", "license", "nvidia"]).strip() == "NVIDIA" else "open"
+        info(f"  Loaded module:          {ver_file.read_text().strip()} ({lic})")
+    else:
+        info(f"  Loaded module:          {C_R}none{C_0} (NVIDIA driver not in use)")
+
+    info()
+    header("Lock (dnf versionlock)")
+    locks = locked_versions("kernel-core")
+    if locks:
+        info(f"  {C_Y}LOCK{C_0}: kernel locked at version {', '.join(locks)}")
+        info(f"  (unlock with: {PROG} unlock, or upgrade with: {PROG} upgrade)")
+    else:
+        info(f"  {C_G}UNLOCK{C_0}: kernel not locked, dnf upgrade will update it")
+        others = locked_kernel_names()
+        if others:
+            warn("there are still locks on other kernel packages: " + " ".join(others))
+    return EXIT_OK
+
+
+def cmd_lock():
+    vr = strip_arch(RUNNING)
+    newest_inst = newest(installed_vrs("kernel-core"))
+    if newest_inst and newest_inst != vr:
+        warn(f"The running kernel ({vr}) is not the latest installed one ({newest_inst}):")
+        warn(f"{vr} will be locked; the {newest_inst} packages stay installed but unlocked.")
+    if not installed_kernel_pkgs(vr):
+        raise Fail(f"no kernel package installed at version {vr}")
+    sudo_auth()
+    with VersionlockBackup() as bk:
+        if not apply_kernel_lock(vr):
+            raise Fail("cannot lock the kernel")
+        bk.commit()
+    ok(f"Kernel locked at version {vr}.")
+    return EXIT_OK
+
+
+def cmd_unlock():
+    if not remove_kernel_locks():
+        raise Fail("dnf versionlock delete failed")
+    left = locked_kernel_names()
+    if left:
+        raise Fail("some kernel locks are still present: " + " ".join(left))
+    ok("No lock on the kernel: kernel upgrades are possible again.")
+    return EXIT_OK
+
+
+def cmd_clean():
+    if not CACHE_DIR.exists():
+        ok(f"Cache already empty ({CACHE_DIR}).")
+    else:
+        shutil.rmtree(CACHE_DIR)
+        ok(f"Cache deleted ({CACHE_DIR}): the test will be run again at the next check.")
+    return EXIT_OK
+
+
+def cmd_install():
+    src = Path(sys.argv[0]).resolve()
+    bindir = Path.home() / ".local/bin"
+    dst = bindir / INSTALL_NAME
+    if not dst.is_symlink() and dst.exists() and dst.resolve() == src:
+        ok(f"The running script is already the installed one ({dst}).")
+        return EXIT_OK
+    bindir.mkdir(parents=True, exist_ok=True)
+    if dst.is_file() and not dst.is_symlink() and dst.read_bytes() == src.read_bytes():
+        ok(f"Already installed and up to date: {dst}")
+    else:
+        what = "Updated" if dst.exists() or dst.is_symlink() else "Installed"
+        dst.unlink(missing_ok=True)
+        shutil.copyfile(src, dst)
+        dst.chmod(0o755)
+        ok(f"{what}: {dst}")
+    if str(bindir) in os.environ.get("PATH", "").split(":"):
+        info(f"  You can now use it from any directory:  {INSTALL_NAME}")
+    else:
+        warn(f'{bindir} is not in PATH: add this line to ~/.bashrc:  export PATH="$HOME/.local/bin:$PATH"')
+    info(f'  Note: this is a copy. After changing {src}, run "{src} install" again.')
+    return EXIT_OK
+
+
+# ------------------------------------------------------------ check / upgrade --
+class Check:
+    def __init__(self, upgrade):
+        self.upgrade = upgrade
+        self.dnf = Dnf()
+
+    def run(self):
+        for c in ("dnf", "rpm", "rpmbuild", "rpm2cpio", "cpio", "make", "gcc", "tar", "xz", "lspci"):
+            if not have(c):
+                raise Fail(f"missing command: {c}")
+        if not is_installed("akmod-nvidia"):
+            raise Fail("akmod-nvidia is not installed")
+        if self.upgrade:
+            self.dnf.refresh()   # fresh metadata before upgrading
+
+        # ---- kernel
+        self.installed_vr = newest(installed_vrs("kernel-core"))
+        header("Kernel")
+        info(f"  Running:       {RUNNING}")
+        info(f"  Installed:     {self.installed_vr}.{ARCH}" if self.installed_vr else "  Installed:")
+        avail = self.dnf.latest("kernel-core")
+        if avail:
+            info(f"  Available:     {avail}.{ARCH}")
+        else:
+            warn("Repositories unreachable: considering installed kernels only.")
+
+        # kernel to check: the latest among available and installed, if newer than
+        # the running one (covers a kernel that is installed but not yet booted)
+        self.newk_vr = newest([avail, self.installed_vr])
+        if not self.newk_vr:
+            raise Fail("cannot determine the kernel version")
+        if vr_cmp(self.newk_vr, strip_arch(RUNNING)) <= 0:
+            ok("No new kernel: the running one is the latest.")
+            return EXIT_OK
+        self.newk = f"{self.newk_vr}.{ARCH}"
+        self.newk_installed = is_installed("kernel-core", self.newk_vr)
+        if self.newk_installed:
+            warn(f"Newer kernel already installed but not running: {self.newk}")
+        else:
+            warn(f"New kernel available: {self.newk}")
+        if kernel_is_locked():
+            info("  Note: the kernel is locked by dnf versionlock.")
+
+        # akmods needs kernel-devel to build the module
+        if (Path("/usr/src/kernels") / self.newk / "Makefile").is_file():
+            ok(f"kernel-devel-{self.newk} already installed")
+        elif self.dnf.available([f"kernel-devel-{self.newk_vr}"]):
+            ok(f"kernel-devel-{self.newk} available in the repositories")
+        else:
+            bad(f"kernel-devel-{self.newk} NOT available: akmods will not be able to build the driver")
+            if self.upgrade:
+                bad("Upgrade cancelled: the kernel lock is unchanged.")
+            return EXIT_INCOMPATIBLE
+
+        # ---- nvidia
+        self.nv_inst = newest(installed_vrs("akmod-nvidia"))
+        nv_avail = self.dnf.latest("akmod-nvidia")
+        self.nv_test = newest([self.nv_inst, nv_avail])
+        info()
+        header("NVIDIA driver (akmod)")
+        info(f"  akmod-nvidia installed:  {self.nv_inst}")
+        info(f"  akmod-nvidia available:  {nv_avail or '?'}")
+        if self.nv_test != self.nv_inst:
+            warn(f"akmod-nvidia update available: testing {self.nv_test}")
+
+        if self.nv_test == self.nv_inst and kmod_ready(self.newk):
+            ok(f"kmod-nvidia-{self.newk} is already installed: the driver is ready.")
+            return self.compatible("module already installed")
+
+        CACHE_DIR.mkdir(parents=True, exist_ok=True)
+        cfg = config_hash()
+        key = f"{self.newk}|nvidia-{self.nv_test}|{cfg}"
+        self.log = CACHE_DIR / f"build-{self.newk}-nvidia-{self.nv_test}-{cfg}.log"
+        cached = load_results().get(key)
+        result = cached.get("result") if isinstance(cached, dict) else None
+        if result in ("OK", "FAIL"):
+            info("  (result of a previous test)")
+            return self.compatible() if result == "OK" else self.incompatible()
+
+        good, elapsed = build_test(self.newk, self.nv_test, self.nv_inst, self.log, self.dnf)
+        save_result(key, "OK" if good else "FAIL")
+        return self.compatible(f"{elapsed}s") if good else self.incompatible()
+
+    # ---- outcomes
+    def compatible(self, detail=""):
+        d = f" ({detail})" if detail else ""
+        info()
+        if self.newk_installed:
+            ok(f"NVIDIA driver {self.nv_test} builds against {self.newk}{d}: you can use the new kernel.")
+            if self.upgrade:
+                return self.do_upgrade()
+            if kmod_ready(self.newk):
+                info("  The module is already built: reboot to use the new kernel.")
+            else:
+                info(f"  akmods will build the module at reboot (or right now with: {PROG} upgrade).")
+            return EXIT_OK
+        ok(f"NVIDIA driver {self.nv_test} builds against {self.newk}{d}: it is safe to upgrade.")
+        if self.upgrade:
+            return self.do_upgrade()
+        info(f"  To upgrade:  {PROG} upgrade")
+        return EXIT_OK
+
+    def incompatible(self):
+        info()
+        if self.newk_installed:
+            bad(f"NVIDIA driver {self.nv_test} does NOT build against {self.newk}, which is already installed.")
+            info(f"  The next boot would use {self.newk} without the NVIDIA driver. To keep")
+            info("  booting the current kernel:")
+            info(f"    sudo grubby --set-default /boot/vmlinuz-{RUNNING}")
+            rm = [f"{n}-{self.newk_vr}" for n in installed_kernel_pkgs(self.newk_vr)
+                  if not re.match(r"^kernel-tools", n)]
+            if rm:
+                info("  or remove the new kernel:  sudo dnf remove " + " ".join(rm))
+        else:
+            bad(f"NVIDIA driver {self.nv_test} does NOT build against {self.newk}: better not to upgrade the kernel.")
+            if self.upgrade:
+                bad("Upgrade cancelled: the kernel lock is unchanged.")
+            elif not kernel_is_locked():
+                info(f"  To prevent the kernel from being upgraded:  {PROG} lock")
+        errs = first_errors(self.log) if getattr(self, "log", None) else []
+        if errs:
+            info("  First errors:")
+            for e in errs:
+                info("    " + e)
+            info(f"  Full log: {self.log}")
+        return EXIT_INCOMPATIBLE
+
+    # ---- upgrade
+    def do_upgrade(self):
+        info()
+        header(f"Upgrading kernel to {self.newk}")
+        if self.newk_installed:
+            info(f"  {self.newk} is already installed: locking this version again and checking akmods.")
+            sudo_auth()
+            with VersionlockBackup() as bk:
+                self.relock(bk)
+            return self.finish()
+
+        # installed kernel packages -> same new version
+        names = installed_kernel_pkgs(self.installed_vr)
+        avail = set(self.dnf.available([f"{n}-{self.newk_vr}" for n in names]))
+        specs = []
+        for n in names:
+            if n in avail:
+                specs.append(f"{n}-{self.newk_vr}")
+            else:
+                warn(f"{n}-{self.newk_vr} not available: it will not be upgraded")
+        if f"kernel-core-{self.newk_vr}" not in specs:
+            raise Fail(f"kernel-core-{self.newk_vr} not available")
+        # installed NVIDIA driver packages -> latest version
+        specs += sorted({h["name"] for h in rpm_headers()
+                         if h["name"] == "akmod-nvidia" or h["name"].startswith("xorg-x11-drv-nvidia")
+                         or (h["name"].startswith("nvidia-") and h["name"] != "nvidia-gpu-firmware")})
+
+        sudo_auth()
+        with VersionlockBackup() as bk:
+            if not remove_kernel_locks():
+                raise Fail("cannot remove the lock")
+            info("Running: sudo dnf upgrade --refresh " + " ".join(specs))
+            if not run_fg(SUDO + ["dnf", "upgrade", "--refresh", *specs]):
+                raise Fail("dnf upgrade failed or was cancelled")
+            if not is_installed("kernel-core", self.newk_vr):
+                raise Fail(f"kernel-core-{self.newk_vr} is not installed")
+            ok(f"Kernel {self.newk} installed.")
+            self.relock(bk)
+        return self.finish()
+
+    def relock(self, bk):
+        if apply_kernel_lock(self.newk_vr):
+            bk.commit()
+            ok(f"Kernel locked at the new version {self.newk_vr}.")
+        else:
+            bk.restore()
+            warn(f"Cannot lock {self.newk_vr}: the previous lock was restored.")
+
+    def finish(self):
+        if wait_akmods(self.newk):
+            ok(f"NVIDIA module for {self.newk} ready: you can reboot.")
+            return EXIT_OK
+        bad(f"The NVIDIA module for {self.newk} was NOT built: do not reboot into the new kernel.")
+        info("  akmods logs: /var/cache/akmods/nvidia/")
+        return EXIT_ERROR
+
+
+def wait_akmods(kver):
+    """Wait for akmods@kver; if it did not start, failed or built an old
+    version, run akmods directly."""
+    info(f"Waiting for akmods to build the NVIDIA module for {kver} (max 15 min) ...")
+    unit = f"akmods@{kver}.service"
+    t = 0
+    while t < 900:
+        if kmod_ready(kver):
+            return True
+        state = out(["systemctl", "show", "-p", "ActiveState", "--value", unit]).strip()
+        if state not in ("activating", "active") and t >= 20:
+            break
+        time.sleep(5)
+        t += 5
+    if kmod_ready(kver):
+        return True
+    warn("The module has not been built: running akmods directly.")
+    run_fg(SUDO + ["akmods", "--force", "--kernels", kver])
+    return kmod_ready(kver)
+
+
+# ---------------------------------------------------------------------- main --
+def _on_signal(signum, frame):
+    raise Fail(f"interrupted (signal {signum})")
+
+
+def main(argv):
+    for sig in (signal.SIGTERM, signal.SIGHUP):
+        signal.signal(sig, _on_signal)
+    if len(argv) > 1:
+        usage()
+        raise Fail("too many arguments")
+    cmd = argv[0] if argv else "help"
+    commands = {
+        "status": cmd_status, "check": lambda: Check(False).run(), "upgrade": lambda: Check(True).run(),
+        "lock": cmd_lock, "unlock": cmd_unlock, "clean": cmd_clean, "install": cmd_install,
+    }
+    if cmd in ("help", "-h", "--help"):
+        usage()
+        return EXIT_OK
+    if cmd not in commands:
+        usage()
+        raise Fail(f"unknown command: {cmd}")
+    return commands[cmd]()
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main(sys.argv[1:]))
+    except Fail as e:
+        print(f"{C_R}[ERROR]{C_0} {e}", file=sys.stderr)
+        sys.exit(e.code)
+    except KeyboardInterrupt:
+        print(f"\n{C_R}[ERROR]{C_0} interrupted", file=sys.stderr)
+        sys.exit(EXIT_ERROR)
+    except Exception:
+        traceback.print_exc()
+        print(f"{C_R}[ERROR]{C_0} unexpected internal error", file=sys.stderr)
+        sys.exit(EXIT_ERROR)
